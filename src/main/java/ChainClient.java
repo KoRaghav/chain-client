@@ -11,8 +11,10 @@ import site.ycsb.ByteIterator;
 import site.ycsb.DB;
 import site.ycsb.Status;
 
+import java.lang.reflect.Array;
 import java.net.InetAddress;
 import java.net.UnknownHostException;
+import java.nio.ByteBuffer;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -29,6 +31,11 @@ public class ChainClient extends DB {
   private static String[] weights;
   private static double totalWeight;
 
+  private static final List<String> logs = Collections.synchronizedList(new ArrayList<>());
+  private static final AtomicInteger cleanupCounter = new AtomicInteger(0);
+  private static final ThreadLocal<Integer> threadId = new ThreadLocal<>();
+  private static final ConcurrentHashMap<Integer, Integer> requestClient = new ConcurrentHashMap<>();
+
   @Override
   public void init() {
     try {
@@ -43,7 +50,7 @@ public class ChainClient extends DB {
           if (readProp.equals("weak")) readType = RequestMessage.WEAK_READ;
           else if (readProp.equals("strong")) readType = RequestMessage.STRONG_READ;
           idCounter = new AtomicInteger(0);
-          //System.err.println("My id: " + myNumber + " field length: " + getProperties().getProperty("fieldlength") +
+          // System.err.println("My id: " + myNumber + " field length: " + getProperties().getProperty("fieldlength") +
           //    " client id: " + idCounter.get());
 
           servers = new LinkedList<>();
@@ -96,8 +103,8 @@ public class ChainClient extends DB {
         }
         int randIdx = -1;
         if (totalWeight == 0) {
-          int threadId = initCounter.getAndIncrement();
-          randIdx = threadId % servers.size();
+          threadId.set(initCounter.getAndIncrement());
+          randIdx = threadId.get() % servers.size();
         } else {
           double random = Math.random() * totalWeight;
           for (int i = 0; i < servers.size(); ++i) {
@@ -150,10 +157,24 @@ public class ChainClient extends DB {
     }
   }
 
+  private String requestTypeToString(byte requestType) {
+    if (requestType == RequestMessage.WRITE) return "Write";
+    else return "Read";
+  }
+
   private Status executeOperation(RequestMessage requestMessage) throws InterruptedException, ExecutionException {
     CompletableFuture<ResponseMessage> future = new CompletableFuture<>();
     Channel channel = threadServer.get();
     opCallbacks.get(channel).put(requestMessage.getcId(), future);
+    int client = threadId.get();
+    requestClient.put(requestMessage.getcId(), client);
+    String log = "CALL " + requestTypeToString(requestMessage.getRequestType()) +
+              " client=" + client +
+              " id=" + requestMessage.getcId() +
+              " key=" + requestMessage.getRequestKey();
+    byte[] request = requestMessage.getRequestValue();
+    if (request.length > 0) log += " value=" + Byte.toString(requestMessage.getRequestValue()[0]);
+    logs.add(log);
     channel.writeAndFlush(requestMessage);
     try {
       future.get(timeoutMillis, TimeUnit.MILLISECONDS);
@@ -208,7 +229,70 @@ public class ChainClient extends DB {
     public void channelRead(ChannelHandlerContext ctx, Object msg) {
       //System.err.println("Message received: " + msg);
       ResponseMessage resp = (ResponseMessage) msg;
+      long hint = -1;
+      byte value = -1;
+      long seq = -1;
+      byte host = -1;
+      int iN = -1;
+      ArrayList<Byte> hosts = new ArrayList<>();
+      ArrayList<Integer> instances = new ArrayList();
+      byte[] response = resp.getResponse();
+      if (response.length == Long.BYTES) {
+        hint = ByteBuffer.wrap(response).getLong();
+      } else if (response.length == Long.BYTES + 1) {
+        hint = ByteBuffer.wrap(Arrays.copyOf(response, Long.BYTES)).getLong();
+        value = response[Long.BYTES];
+      } else if (response.length > Long.BYTES) {
+        seq = ByteBuffer.wrap(Arrays.copyOf(response, Long.BYTES)).getLong();
+        int i = Long.BYTES;
+        if ((response.length - Long.BYTES) % (Integer.BYTES + 1) == 1) {
+          value = response[Long.BYTES];
+          i += 1;
+        }
+        host = response[i++];
+        iN = ByteBuffer.wrap(Arrays.copyOfRange(response, i, i+Integer.BYTES)).getInt();
+        i += Integer.BYTES;
+        while (i<response.length) {
+          byte h = response[i++];
+          hosts.add(h);
+          int d = ByteBuffer.wrap(Arrays.copyOfRange(response, i, i+Integer.BYTES)).getInt();
+          instances.add(d);
+          i+=Integer.BYTES;
+        }
+      }
+      String log = "RET client=" + requestClient.get(resp.getcId()) + " id=" + resp.getcId();
+      if (hint != -1) log += " hint=" + hint;
+      if (value != -1) log += " value=" + Byte.toString(value) ;
+      if (seq != -1) {
+        log += " seq=" + Long.toString(seq);
+        log += " coord=" + Long.toString(host);
+        log += " i=" + Long.toString(iN);
+        log += " deps=" + instances.toString();
+        log += " hosts=" + hosts.toString();
+      }
+      logs.add(log);
       opCallbacks.get(ctx.channel()).get(resp.getcId()).complete(resp);
+    }
+  }
+
+  @Override
+  public void cleanup() {
+    int finished = cleanupCounter.incrementAndGet();
+    int totalThreads = Integer.parseInt(getProperties().getProperty("threadcount", "1"));
+    if (finished == totalThreads) {
+      synchronized (logs) {
+        try {
+          String hostname = InetAddress.getLocalHost().getHostName();
+          String filename = hostname + ".log";
+          java.nio.file.Path dir = java.nio.file.Paths.get("/output");
+          java.nio.file.Files.createDirectories(dir);
+          java.nio.file.Path file = dir.resolve(filename);
+          java.nio.file.Files.write(file, logs, java.nio.charset.StandardCharsets.UTF_8);
+          System.err.println("Log written to " + file.toAbsolutePath());
+        } catch (Exception e) {
+          e.printStackTrace();
+        }
+      }
     }
   }
 }
